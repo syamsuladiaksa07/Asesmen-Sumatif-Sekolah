@@ -1,0 +1,6 @@
+{
+  "name": "Asesmen Sumatif - SD-SMP SATAP 11 Rarowatu Utara",
+  "description": "Sistem ujian online dengan pengawasan anti-kecurangan otomatis, rekap nilai, bank soal, dan dashboard operator langsung untuk SD-SMP SATAP Negeri 11 Rarowatu Utara.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
