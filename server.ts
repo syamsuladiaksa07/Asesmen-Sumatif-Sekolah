@@ -19,12 +19,15 @@ import type {
   ViolationLog,
 } from './src/types.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const STORE_FILE = path.join(DATA_DIR, 'exam-store.json');
+const SUPABASE_URL = process.env.SUPABASE_URL?.replace(/\/$/, '');
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-const OPERATOR_USERNAME = process.env.OPERATOR_USERNAME || 'asesmensatap11';
-const OPERATOR_PASSWORD = process.env.OPERATOR_PASSWORD || '@SMPsatap11';
+const OPERATOR_USERNAME = process.env.OPERATOR_USERNAME || (process.env.VERCEL ? '' : 'asesmensatap11');
+const OPERATOR_PASSWORD = process.env.OPERATOR_PASSWORD || (process.env.VERCEL ? '' : '@SMPsatap11');
+const OPERATOR_TOKEN_SECRET = process.env.OPERATOR_TOKEN_SECRET || OPERATOR_PASSWORD;
 
 const DEFAULT_CONFIG: ExamConfig = {
   schoolName: 'SD-SMP SATAP Negeri 11 Rarowatu Utara',
@@ -418,19 +421,87 @@ function loadStore(): ExamStoreState {
   return createInitialState();
 }
 
-function persistStore(state: ExamStoreState): void {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+let store: ExamStoreState = createInitialState();
+let pendingSave: Promise<void> = Promise.resolve();
+
+function normalizeStoredState(parsed: Partial<ExamStoreState>): ExamStoreState {
+  if (!Array.isArray(parsed.subjects) || parsed.subjects.length === 0) return createInitialState();
+  return {
+    config: { ...DEFAULT_CONFIG, ...(parsed.config || {}) },
+    students: Array.isArray(parsed.students) ? parsed.students : DEFAULT_STUDENTS,
+    subjects: parsed.subjects.map((sub) => ({
+      ...sub,
+      questions: Array.isArray(sub.questions)
+        ? sub.questions.map((q, idx) => normalizeQuestion(q, `${sub.id}-q-${idx}`))
+        : [],
+    })),
+    sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+    violations: Array.isArray(parsed.violations) ? parsed.violations : [],
+  };
+}
+
+async function loadPersistentStore(): Promise<void> {
+  if (process.env.VERCEL && (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY)) {
+    throw new Error('SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY belum diatur.');
+  }
+  if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
+    const response = await fetch(
+      `${SUPABASE_URL}/rest/v1/exam_app_state?select=state&id=eq.1`,
+      { headers: { apikey: SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}` } },
+    );
+    if (!response.ok) throw new Error(`Supabase gagal membaca data (${response.status}).`);
+    const rows = await response.json() as Array<{ state: Partial<ExamStoreState> }>;
+    if (rows.length > 0 && rows[0].state) {
+      store = normalizeStoredState(rows[0].state);
+    } else {
+      store = createInitialState();
+      await savePersistentStore(store);
     }
-    fs.writeFileSync(STORE_FILE, JSON.stringify(state, null, 2), 'utf-8');
+    return;
+  }
+
+  // Penyimpanan file hanya dipakai saat menjalankan aplikasi di komputer sendiri.
+  try {
+    if (fs.existsSync(STORE_FILE)) {
+      store = normalizeStoredState(JSON.parse(fs.readFileSync(STORE_FILE, 'utf-8')) as Partial<ExamStoreState>);
+    } else {
+      store = createInitialState();
+    }
   } catch (err) {
-    console.warn('Penyimpanan disk gagal, berjalan di memori:', err);
+    console.warn('Gagal membaca penyimpanan lokal, memakai data awal:', err);
+    store = createInitialState();
   }
 }
 
-let store: ExamStoreState = loadStore();
-const operatorTokens = new Set<string>();
+async function savePersistentStore(state: ExamStoreState): Promise<void> {
+  if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
+    const response = await fetch(`${SUPABASE_URL}/rest/v1/exam_app_state?on_conflict=id`, {
+      method: 'POST',
+      headers: {
+        apikey: SUPABASE_SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates,return=minimal',
+      },
+      body: JSON.stringify({ id: 1, state, updated_at: new Date().toISOString() }),
+    });
+    if (!response.ok) throw new Error(`Supabase gagal menyimpan data (${response.status}): ${await response.text()}`);
+    return;
+  }
+
+  // Fallback lokal untuk pengembangan di komputer, bukan untuk penyimpanan Vercel.
+  if (process.env.VERCEL) throw new Error('SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY wajib diatur di Vercel.');
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(STORE_FILE, JSON.stringify(state, null, 2), 'utf-8');
+}
+
+function persistStore(state: ExamStoreState): void {
+  pendingSave = pendingSave
+    .catch(() => {})
+    .then(() => savePersistentStore(state))
+    .catch((err) => { console.error('Gagal menyimpan data permanen:', err); throw err; });
+}
+
 const operatorSseClients = new Set<express.Response>();
 const studentSseClients = new Map<string, Set<express.Response>>();
 
@@ -478,13 +549,33 @@ function extractOperatorToken(req: express.Request): string {
   return '';
 }
 
+function createOperatorToken(): string {
+  const payload = Buffer.from(JSON.stringify({ exp: Date.now() + 12 * 60 * 60 * 1000 })).toString('base64url');
+  const signature = crypto.createHmac('sha256', OPERATOR_TOKEN_SECRET).update(payload).digest('base64url');
+  return `${payload}.${signature}`;
+}
+
+function isValidOperatorToken(token: string): boolean {
+  if (!OPERATOR_TOKEN_SECRET) return false;
+  const [payload, signature] = token.split('.');
+  if (!payload || !signature) return false;
+  const expected = crypto.createHmac('sha256', OPERATOR_TOKEN_SECRET).update(payload).digest();
+  let actual: Buffer;
+  try { actual = Buffer.from(signature, 'base64url'); } catch { return false; }
+  if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return false;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { exp?: number };
+    return typeof data.exp === 'number' && data.exp > Date.now();
+  } catch { return false; }
+}
+
 function requireOperator(
   req: express.Request,
   res: express.Response,
   next: express.NextFunction,
 ): void {
   const token = extractOperatorToken(req);
-  if (!token || !operatorTokens.has(token)) {
+  if (!token || !isValidOperatorToken(token)) {
     res
       .status(401)
       .json({ error: 'Sesi Operator tidak valid atau telah berakhir. Silakan login ulang.' });
@@ -710,9 +801,29 @@ Aturan ekstraksi:
     .filter((q) => q.q.length > 0);
 }
 
-async function startServer() {
+async function createApp() {
   const app = express();
   app.use(express.json({ limit: '16mb' }));
+
+  // Setiap permintaan membaca kondisi terbaru dari database permanen.
+  app.use(async (_req, res, next) => {
+    try {
+      await loadPersistentStore();
+      const originalJson = res.json.bind(res);
+      res.json = ((body?: any) => {
+        return pendingSave.then(() => originalJson(body)).catch((err) => {
+          console.error(err);
+          pendingSave = Promise.resolve();
+          if (!res.headersSent) res.status(500);
+          return originalJson({ error: 'Data gagal disimpan. Periksa pengaturan database Supabase.' });
+        });
+      }) as typeof res.json;
+      next();
+    } catch (err) {
+      console.error('Gagal memuat database:', err);
+      res.status(503).json({ error: 'Database belum terhubung. Periksa pengaturan Supabase di Vercel.' });
+    }
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -730,21 +841,19 @@ async function startServer() {
     const username = String(req.body?.username ?? '').trim();
     const password = String(req.body?.password ?? '');
 
-    if (username !== OPERATOR_USERNAME || password !== OPERATOR_PASSWORD) {
+    if (!OPERATOR_USERNAME || !OPERATOR_PASSWORD || !OPERATOR_TOKEN_SECRET || username !== OPERATOR_USERNAME || password !== OPERATOR_PASSWORD) {
       res.status(401).json({
         error: 'Username atau password Operator/Guru salah. Akses ditolak.',
       });
       return;
     }
 
-    const token = crypto.randomBytes(24).toString('hex');
-    operatorTokens.add(token);
+    const token = createOperatorToken();
     res.json({ token, state: store });
   });
 
   app.post('/api/operator/logout', (req, res) => {
-    const token = extractOperatorToken(req);
-    if (token) operatorTokens.delete(token);
+    // Token berlaku maksimal 12 jam; browser menghapus token saat logout.
     res.json({ ok: true });
   });
 
@@ -1307,12 +1416,15 @@ async function startServer() {
     });
   }
 
+  return app;
+}
+
+const app = await createApp();
+export default app;
+
+// Di Vercel, app dipanggil sebagai serverless function. Di komputer sendiri, jalankan server biasa.
+if (!process.env.VERCEL) {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server Asesmen Sumatif berjalan di http://localhost:${PORT}`);
   });
 }
-
-startServer().catch((err) => {
-  console.error('Gagal menjalankan server:', err);
-  process.exit(1);
-});
